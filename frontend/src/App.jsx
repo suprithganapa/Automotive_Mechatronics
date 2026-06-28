@@ -1,83 +1,154 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
-import { LineChart, Line, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } from "recharts";
-import { Battery, Thermometer, Activity, AlertTriangle, Shield, Zap, Clock, Heart, Gauge, ChevronDown, Bell, RotateCcw, Cpu, Radio, TrendingUp, Waves } from "lucide-react";
+/**
+ * VoltGuard BMS v2.1 — AI-Adaptive Battery Management Dashboard
+ *
+ * Modes
+ *   DEMO  — NASA PCoE real discharge data replayed per driving scenario
+ *   LIVE  — Real EV battery ECU via OBD2 / CAN bus (hardware required)
+ *
+ * Driving scenarios (demo mode)
+ *   Normal Drive · Aggressive · Highway Cruise · City Stop-Go
+ *
+ * AI engine stack
+ *   EKF (1RC Thevenin) → SoC / OCV / internal resistance estimation
+ *   XGBoost (4 models) → stress, temp-60s, degradation rate, RUL
+ *   Rule engine        → adaptive interventions guided by ML outputs
+ */
 
-const OCV_TABLE = { soc: [0,.05,.1,.15,.2,.25,.3,.35,.4,.45,.5,.55,.6,.65,.7,.75,.8,.85,.9,.95,1], ocv: [2.8,3.25,3.42,3.5,3.55,3.58,3.61,3.63,3.65,3.68,3.7,3.73,3.76,3.8,3.84,3.9,3.96,4.02,4.08,4.13,4.2] };
-function interpOCV(soc) { const s = Math.max(0, Math.min(1, soc)); let i = 0; for (; i < OCV_TABLE.soc.length - 1; i++) if (OCV_TABLE.soc[i+1] >= s) break; const t = (s - OCV_TABLE.soc[i]) / (OCV_TABLE.soc[i+1] - OCV_TABLE.soc[i]); return OCV_TABLE.ocv[i] + t * (OCV_TABLE.ocv[i+1] - OCV_TABLE.ocv[i]); }
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import {
+  AreaChart, Area, LineChart, Line,
+  XAxis, YAxis, CartesianGrid, Tooltip,
+  ResponsiveContainer, ReferenceLine,
+} from "recharts";
 
-function generateInitialData() {
-  const data = []; let soc = 0.82, temp = 27, t = 0;
-  for (let i = 0; i < 120; i++) {
-    const phase = i < 40 ? 'urban' : i < 80 ? 'highway' : 'urban';
-    const current = phase === 'highway' ? 55 + 12*Math.sin(i*0.15) + (Math.random()-0.5)*6 : 22 + 18*Math.sin(i*0.2) + 12*Math.max(0,Math.sin(i*0.35)) + (Math.random()-0.5)*5;
-    soc -= current * 0.5 / (3600 * 20); soc = Math.max(0.05, Math.min(0.98, soc));
-    const heat = current*current*0.025*96/1200, cool = 0.008*(temp-25); temp += (heat - cool)*0.5 + (Math.random()-0.5)*0.08; temp = Math.max(20, Math.min(60, temp));
-    const cellV = interpOCV(soc) - current/4*0.025; const packV = cellV * 96;
-    const cRate = Math.abs(current)/20, tempStress = 1/(1+Math.exp(-(temp-40)/5)), crStress = Math.min(1,(cRate/2)**1.5);
-    const stress = 0.3*tempStress + 0.3*crStress + 0.2*4*(soc-0.5)**2 + 0.2*Math.random()*0.3;
-    t += 0.5;
-    data.push({ time: Math.round(t), timeLabel: `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`, soc: Math.round(soc*1000)/10, voltage: Math.round(packV*10)/10, current: Math.round(current*10)/10, temperature: Math.round(temp*10)/10, cellV: Math.round(cellV*1000)/1000, power: Math.round(packV*current/100)/10, stress: Math.round(stress*1000)/1000, phase });
-  }
-  return data;
-}
-
-const MODE_STYLES = {
-  normal: { bg: '#0d2818', border: '#166534', text: '#4ade80', label: 'Operational' },
-  warning: { bg: '#2d1f05', border: '#92400e', text: '#fbbf24', label: 'Warning' },
-  healing: { bg: '#1e1040', border: '#6d28d9', text: '#a78bfa', label: 'Self-healing' },
-  emergency: { bg: '#2d0a0a', border: '#991b1b', text: '#f87171', label: 'Emergency' },
+// ─── Design tokens ──────────────────────────────────────────────────────────
+const C = {
+  bg:      "#07090f",
+  surface: "#0d1117",
+  card:    "#111927",
+  cardHi:  "#141d2b",
+  border:  "#1c2a3a",
+  bordHi:  "#243348",
+  text:    "#c8d6ea",
+  muted:   "#4d6480",
+  dim:     "#2a3850",
+  green:   "#22c55e",
+  amber:   "#f59e0b",
+  red:     "#ef4444",
+  blue:    "#3b82f6",
+  purple:  "#8b5cf6",
+  teal:    "#14b8a6",
+  cyan:    "#06b6d4",
 };
+const MONO = "'JetBrains Mono','Courier New',ui-monospace,monospace";
+const SANS = "Inter,'Segoe UI',system-ui,sans-serif";
 
-function SocGauge({ value, health }) {
-  const r = 62, cx = 72, cy = 74, startAngle = 140, endAngle = 400;
-  const range = endAngle - startAngle;
-  const angle = startAngle + (value / 100) * range;
-  const toRad = d => d * Math.PI / 180;
-  const arcPath = (start, end) => {
-    const x1 = cx + r * Math.cos(toRad(start)), y1 = cy + r * Math.sin(toRad(start));
-    const x2 = cx + r * Math.cos(toRad(end)), y2 = cy + r * Math.sin(toRad(end));
-    const large = end - start > 180 ? 1 : 0;
-    return `M ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2}`;
-  };
-  const color = value > 50 ? '#10b981' : value > 20 ? '#f59e0b' : '#ef4444';
-  return (
-    <svg viewBox="0 0 144 130" style={{width:'100%',maxWidth:200}}>
-      <path d={arcPath(startAngle, endAngle)} fill="none" stroke="#1e293b" strokeWidth="10" strokeLinecap="round"/>
-      {value > 0 && <path d={arcPath(startAngle, Math.min(angle, endAngle))} fill="none" stroke={color} strokeWidth="10" strokeLinecap="round" style={{filter:`drop-shadow(0 0 6px ${color}40)`}}/>}
-      <text x={cx} y={cy-4} textAnchor="middle" fill="#f1f5f9" fontSize="28" fontWeight="500" style={{fontVariantNumeric:'tabular-nums'}}>{Math.round(value)}%</text>
-      <text x={cx} y={cy+14} textAnchor="middle" fill="#64748b" fontSize="10" letterSpacing="0.5">STATE OF CHARGE</text>
-      <text x={cx} y={cy+28} textAnchor="middle" fill={color} fontSize="11" fontWeight="500">{health}% healthy</text>
-    </svg>
-  );
+// ─── Indian EV catalogue ─────────────────────────────────────────────────────
+const VEHICLES = [
+  { id:"mahindra_be6",      name:"Mahindra BE6",       sub:"59 kWh  ·  NMC  ·  400 V",   type:"car"     },
+  { id:"mahindra_be6e",     name:"Mahindra BE6e",      sub:"79 kWh  ·  NMC  ·  400 V",   type:"car"     },
+  { id:"tata_nexon_ev_max", name:"Tata Nexon EV Max",  sub:"40.5 kWh  ·  NMC  ·  346 V", type:"car"     },
+  { id:"tata_punch_ev",     name:"Tata Punch EV",      sub:"35 kWh  ·  NMC  ·  317 V",   type:"car"     },
+  { id:"mg_cyberster",      name:"MG Cyberster",       sub:"77 kWh  ·  NMC  ·  389 V",   type:"car"     },
+  { id:"mg_comet_ev",       name:"MG Comet EV",        sub:"17.3 kWh  ·  LFP  ·  243 V", type:"car"     },
+  { id:"ola_s1_pro",        name:"Ola S1 Pro Gen-2",   sub:"3.97 kWh  ·  NMC  ·  72 V",  type:"scooter" },
+  { id:"ather_450x",        name:"Ather 450X Gen 3",   sub:"2.9 kWh  ·  NMC  ·  60 V",   type:"scooter" },
+];
+
+// ─── Driving scenarios ───────────────────────────────────────────────────────
+const SCENARIOS = [
+  { id:"normal",     label:"Normal Drive",    desc:"Urban / suburban",        color:C.blue,   icon:"◎" },
+  { id:"aggressive", label:"Aggressive",      desc:"High-performance",        color:C.red,    icon:"◈" },
+  { id:"highway",    label:"Highway Cruise",  desc:"Sustained motorway",      color:C.amber,  icon:"◉" },
+  { id:"city",       label:"City Stop-Go",    desc:"Frequent accel/brake",    color:C.teal,   icon:"◌" },
+];
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+const fmt  = (v, d = 1) => (v == null || isNaN(v) ? "—" : Number(v).toFixed(d));
+const fmtI = v          => (v == null || isNaN(v) ? "—" : Math.round(v).toLocaleString("en-IN"));
+
+function modeColor(m) {
+  return { emergency:"#ef4444", healing:"#8b5cf6", micro_rest:"#8b5cf6", warning:"#f59e0b" }[m] ?? C.green;
+}
+function modeLabel(m) {
+  return { normal:"Operational", warning:"Warning", healing:"Self-Healing", micro_rest:"Micro-Rest", emergency:"Emergency" }[m] ?? "—";
+}
+function stressColor(si) {
+  return si >= 0.85 ? C.red : si >= 0.60 ? C.amber : C.green;
 }
 
-function MetricCard({ icon: Icon, label, value, unit, trend, color = '#94a3b8', small }) {
+// ─── Sub-components ──────────────────────────────────────────────────────────
+
+function Metric({ label, value, unit, color = C.text }) {
   return (
-    <div style={{padding: small ? '10px 12px' : '14px 16px', background:'#0f172a', borderRadius:10, border:'1px solid #1e293b', flex:1, minWidth: small ? 100 : 130}}>
-      <div style={{display:'flex',alignItems:'center',gap:6,marginBottom:small?4:8}}>
-        <Icon size={small?13:14} color={color} strokeWidth={1.8}/>
-        <span style={{fontSize:11,color:'#64748b',letterSpacing:0.3,textTransform:'uppercase'}}>{label}</span>
+    <div style={{ padding:"10px 10px", background:C.surface, borderRadius:5, border:`1px solid ${C.border}`, flex:1 }}>
+      <div style={{ fontSize:9, color:C.muted, textTransform:"uppercase", letterSpacing:"0.06em", marginBottom:4 }}>{label}</div>
+      <div style={{ display:"flex", alignItems:"baseline", gap:3 }}>
+        <span style={{ fontSize:18, fontWeight:700, color, fontFamily:MONO, fontVariantNumeric:"tabular-nums" }}>{value}</span>
+        {unit && <span style={{ fontSize:10, color:C.muted }}>{unit}</span>}
       </div>
-      <div style={{display:'flex',alignItems:'baseline',gap:4}}>
-        <span style={{fontSize:small?18:22,fontWeight:500,color:'#e2e8f0',fontVariantNumeric:'tabular-nums'}}>{value}</span>
-        <span style={{fontSize:11,color:'#64748b'}}>{unit}</span>
-      </div>
-      {trend !== undefined && <div style={{fontSize:10,color:trend>0?'#f59e0b':'#10b981',marginTop:3}}>{trend > 0 ? '▲' : '▼'} {Math.abs(trend)}</div>}
     </div>
   );
 }
 
-function CellGrid({ cells }) {
+function SoCGauge({ soc = 0, soh = 100 }) {
+  const pct = Math.max(0, Math.min(100, soc));
+  const r = 66, cx = 78, cy = 80;
+  const sa = 145, sw = 250;
+  const toRad = d => d * Math.PI / 180;
+  const arc = (a1, a2) => {
+    const x1 = cx+r*Math.cos(toRad(a1)), y1 = cy+r*Math.sin(toRad(a1));
+    const x2 = cx+r*Math.cos(toRad(a2)), y2 = cy+r*Math.sin(toRad(a2));
+    return `M ${x1} ${y1} A ${r} ${r} 0 ${a2-a1>180?1:0} 1 ${x2} ${y2}`;
+  };
+  const ea  = sa + (pct/100)*sw;
+  const col = pct > 50 ? C.green : pct > 20 ? C.amber : C.red;
+  const ticks = [0,.25,.5,.75,1].map(f => {
+    const a = sa + f*sw, ri = r-8, ro = r+2;
+    return { x1:cx+ri*Math.cos(toRad(a)), y1:cy+ri*Math.sin(toRad(a)), x2:cx+ro*Math.cos(toRad(a)), y2:cy+ro*Math.sin(toRad(a)) };
+  });
   return (
-    <div style={{display:'grid',gridTemplateColumns:'repeat(6,1fr)',gap:3}}>
-      {cells.map((v, i) => {
-        const pct = Math.max(0, Math.min(1, (v - 3.2) / (4.2 - 3.2)));
-        const hue = pct > 0.5 ? 142 : pct > 0.25 ? 45 : 0;
-        const sat = 70 - pct * 20;
+    <svg viewBox="0 0 156 144" style={{ width:"100%", maxWidth:190, display:"block", margin:"0 auto" }}>
+      <path d={arc(sa, sa+sw)} fill="none" stroke={C.border} strokeWidth={9} strokeLinecap="butt"/>
+      {pct>0 && <path d={arc(sa, Math.min(ea, sa+sw))} fill="none" stroke={col} strokeWidth={9} strokeLinecap="butt"/>}
+      {ticks.map((tk,i) => <line key={i} {...tk} stroke={C.dim} strokeWidth={1.5}/>)}
+      <text x={cx} y={cy-6}  textAnchor="middle" fill={C.text}  fontSize={30} fontWeight={700} fontFamily={MONO} style={{fontVariantNumeric:"tabular-nums"}}>{Math.round(pct)}</text>
+      <text x={cx} y={cy+10} textAnchor="middle" fill={C.muted} fontSize={9}  letterSpacing="0.08em">STATE OF CHARGE %</text>
+      <text x={cx} y={cy+24} textAnchor="middle" fill={col}     fontSize={10} fontWeight={500} fontFamily={MONO}>SoH {fmt(soh,1)} %</text>
+    </svg>
+  );
+}
+
+function BarMetric({ label, value, max=100, color=C.blue, valueLabel }) {
+  const pct = Math.max(0, Math.min(100, (value/max)*100));
+  return (
+    <div style={{ marginBottom:9 }}>
+      <div style={{ display:"flex", justifyContent:"space-between", marginBottom:3 }}>
+        <span style={{ fontSize:10, color:C.muted }}>{label}</span>
+        <span style={{ fontSize:11, color, fontFamily:MONO }}>{valueLabel ?? fmt(value,2)}</span>
+      </div>
+      <div style={{ height:4, background:C.border, borderRadius:2 }}>
+        <div style={{ height:"100%", width:`${pct}%`, background:color, borderRadius:2, transition:"width 0.4s" }}/>
+      </div>
+    </div>
+  );
+}
+
+function CellGrid({ cells = [], minV = 2.5, maxV = 4.2 }) {
+  const list = cells.length ? cells : Array(12).fill(null);
+  return (
+    <div style={{ display:"grid", gridTemplateColumns:"repeat(6,1fr)", gap:3 }}>
+      {list.map((v,i) => {
+        const pct   = v==null ? 0.5 : Math.max(0, Math.min(1,(v-minV)/(maxV-minV)));
+        const color = pct>.5 ? C.green : pct>.25 ? C.amber : C.red;
         return (
-          <div key={i} style={{padding:'5px 3px',background:`hsla(${hue},${sat}%,${20+pct*15}%,0.6)`,borderRadius:4,textAlign:'center',border:'1px solid #1e293b'}}>
-            <div style={{fontSize:9,color:'#64748b',marginBottom:1}}>C{i+1}</div>
-            <div style={{fontSize:11,color:'#e2e8f0',fontVariantNumeric:'tabular-nums',fontWeight:500}}>{v.toFixed(2)}</div>
+          <div key={i} style={{
+            padding:"5px 2px", textAlign:"center",
+            background:C.surface, border:`1px solid ${C.border}`,
+            borderRadius:4, borderBottom:`2px solid ${v==null?C.dim:color}`,
+          }}>
+            <div style={{ fontSize:8, color:C.muted, marginBottom:1 }}>C{String(i+1).padStart(2,"0")}</div>
+            <div style={{ fontSize:10, color:C.text, fontFamily:MONO }}>{v==null?"—":v.toFixed(3)}</div>
           </div>
         );
       })}
@@ -85,304 +156,844 @@ function CellGrid({ cells }) {
   );
 }
 
-function HealingLog({ actions }) {
-  if (!actions.length) return <div style={{padding:16,color:'#475569',fontSize:13,textAlign:'center'}}>No healing actions triggered</div>;
+function HealingEntry({ a, i }) {
+  const pc = (a.priority<2) ? C.red : (a.priority<4) ? C.amber : C.purple;
   return (
-    <div style={{maxHeight:180,overflowY:'auto'}}>
-      {actions.map((a, i) => (
-        <div key={i} style={{padding:'8px 12px',borderBottom:'1px solid #1e293b',display:'flex',gap:10,alignItems:'flex-start'}}>
-          <div style={{width:6,height:6,borderRadius:'50%',marginTop:6,flexShrink:0,background: a.priority < 2 ? '#ef4444' : a.priority < 4 ? '#f59e0b' : '#8b5cf6'}}/>
-          <div style={{flex:1}}>
-            <div style={{fontSize:12,color:'#e2e8f0'}}>{a.reason}</div>
-            <div style={{fontSize:10,color:'#64748b',marginTop:2}}>{a.type} · {a.time}</div>
-          </div>
+    <div style={{
+      display:"flex", gap:8, padding:"7px 12px",
+      borderBottom:`1px solid ${C.border}`,
+      background: i%2 ? `${C.surface}80` : "transparent",
+    }}>
+      <div style={{ width:3, borderRadius:2, background:pc, flexShrink:0 }}/>
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ fontSize:11, color:C.text, lineHeight:1.4 }}>{a.trigger_reason ?? a.reason ?? a}</div>
+        <div style={{ fontSize:9, color:C.muted, marginTop:2, fontFamily:MONO }}>
+          {a.action_type ?? a.type ?? "AI intervention"}
         </div>
+      </div>
+    </div>
+  );
+}
+
+function ChartTip({ active, payload, label, unit="" }) {
+  if (!active || !payload?.length) return null;
+  return (
+    <div style={{ background:C.cardHi, border:`1px solid ${C.border}`, borderRadius:5, padding:"7px 10px", fontSize:11 }}>
+      {payload.map((p,i) => (
+        <div key={i} style={{ color:p.color, fontFamily:MONO }}>{fmt(p.value,3)} {unit}</div>
       ))}
     </div>
   );
 }
 
-const CHART_COLORS = { voltage: '#3b82f6', current: '#f59e0b', temperature: '#ef4444', power: '#8b5cf6', stress: '#10b981' };
+// Pulsing dot for live/scanning indicators
+function Dot({ color, pulse=false }) {
+  return (
+    <div style={{
+      width:7, height:7, borderRadius:"50%", background:color, flexShrink:0,
+      animation: pulse ? "blink 1.6s ease-in-out infinite" : "none",
+    }}/>
+  );
+}
 
+// ─── Main App ────────────────────────────────────────────────────────────────
 export default function VoltGuardDashboard() {
-  const [data, setData] = useState(() => generateInitialData());
-  const [mode, setMode] = useState('normal');
-  const [activeChart, setActiveChart] = useState('voltage');
-  const [tick, setTick] = useState(0);
-  const [healingActions, setHealingActions] = useState([]);
-  const [isPaused, setIsPaused] = useState(false);
-  const stateRef = useRef({ soc: 0.68, temp: 32, time: 60, phase: 'urban', phaseTimer: 0, warningCount: 0 });
+  // WebSocket
+  const [wsStatus, setWsStatus] = useState("connecting");
+  // Data
+  const [latest,  setLatest]   = useState(null);
+  const [history, setHistory]  = useState([]);
+  const [healLog, setHealLog]  = useState([]);
+  // UI
+  const [vehicle,   setVehicle]   = useState(VEHICLES[0]);
+  const [tab,       setTab]       = useState("voltage");
+  const [showDrop,  setShowDrop]  = useState(false);
+  const [clockStr,  setClockStr]  = useState("");
+  // Mode & scenario
+  const [appMode,    setAppMode]   = useState("demo");  // "demo" | "live"
+  const [scenario,   setScenario]  = useState("normal");
+  const [liveStatus, setLiveStatus]= useState("idle");  // idle/scanning/waiting/connected
+  const [liveInfo,   setLiveInfo]  = useState({});
+  const [liveLog,    setLiveLog]   = useState([]);
 
-  const cells = useMemo(() => {
-    const last = data[data.length - 1];
-    if (!last) return Array(12).fill(3.7);
-    const base = last.cellV || 3.7;
-    return Array.from({length: 12}, (_, i) => base + (Math.sin(i*1.3)*0.012 + (Math.random()-0.5)*0.008));
-  }, [data]);
+  const wsRef    = useRef(null);
+  const retryRef = useRef(null);
 
-  const latest = data[data.length - 1] || {};
-  const health = useMemo(() => Math.max(78, Math.min(98, 95 - tick * 0.008)), [tick]);
-  const range = useMemo(() => Math.round((latest.soc || 70) / 100 * 6.5 * 69), [latest.soc]);
-  const predTemp = useMemo(() => Math.round(((latest.temperature || 30) + (latest.stress || 0.2) * 8) * 10) / 10, [latest]);
-  const rul = useMemo(() => Math.max(800, Math.round(2200 - tick * 0.5 - (latest.stress || 0) * 100)), [tick, latest.stress]);
+  // ── Clock ─────────────────────────────────────────────────────────────
+  useEffect(() => {
+    const tick = () => setClockStr(new Date().toLocaleTimeString("en-IN", { hour12:false }));
+    tick();
+    const iv = setInterval(tick, 1000);
+    return () => clearInterval(iv);
+  }, []);
+
+  // ── WebSocket ─────────────────────────────────────────────────────────
+  const connect = useCallback(() => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    setWsStatus("connecting");
+    const ws = new WebSocket("ws://localhost:8000/ws/bms");
+    wsRef.current = ws;
+
+    ws.onopen = () => setWsStatus("live");
+
+    ws.onmessage = e => {
+      try {
+        const d = JSON.parse(e.data);
+
+        // ── Control messages ────────────────────────────────────────
+        if (d.type === "vehicle_changed")  return;
+        if (d.type === "error")            return;
+        if (d.type === "scenario_changed") { setScenario(d.scenario); return; }
+        if (d.type === "mode_changed") {
+          setAppMode(d.mode);
+          if (d.mode === "live") setLiveStatus("scanning");
+          return;
+        }
+        if (d.type === "live_status") {
+          setLiveStatus(d.status ?? "waiting");
+          if (d.info)  setLiveInfo(d.info);
+          if (d.log)   setLiveLog(d.log);
+          return;
+        }
+
+        // ── Telemetry frame ─────────────────────────────────────────
+        const s  = d.sensor      ?? {};
+        const es = d.estimation  ?? {};
+        const p  = d.prediction  ?? {};
+        const c  = d.control     ?? {};
+        const dg = d.degradation ?? {};
+        const sy = d.system      ?? {};
+
+        const frame = {
+          t:          d.timestamp,
+          packV:      s.pack_voltage,
+          packI:      s.pack_current,
+          temp:       s.temperature,
+          cellV:      s.cell_voltages ?? [],
+          dataSource: s.data_source,
+          soc:        es.soc_pct ?? (es.soc != null ? es.soc*100 : null),
+          ocv:        es.ocv,
+          vrc1:       es.v_rc1,
+          innov:      es.innovation,
+          intRes:     es.internal_resistance,
+          conf:       es.confidence,
+          energyKwh:  es.energy_remaining_kwh,
+          rangeKm:    es.estimated_range_km,
+          stress:     p.stress_index,
+          tempFC:     p.temp_prediction_60s,
+          degRate:    p.degradation_rate,
+          rul:        p.remaining_useful_life,
+          risk:       p.risk_level,
+          soh:        dg.soh_pct,
+          cycles:     dg.cycle_count,
+          ahTotal:    dg.total_ah_throughput,
+          mode:       c.mode,
+          powerLim:   c.power_limit_pct,
+          cooling:    c.cooling_duty,
+          balancing:  c.balancing,
+          microRest:  c.micro_rest,
+          actions:    c.active_actions ?? [],
+          appMode:    sy.app_mode,
+          scenario:   sy.scenario,
+          liveStatus: sy.live_status,
+        };
+
+        setLatest(frame);
+        setHistory(prev => {
+          const n = [...prev, frame];
+          return n.length > 240 ? n.slice(n.length - 240) : n;
+        });
+
+        if (frame.actions.length) {
+          setHealLog(prev => {
+            const entries = frame.actions.map((a, i) => ({
+              trigger_reason: a,
+              action_type: "AI Decision",
+              priority: i + 1,
+            }));
+            return [...entries, ...prev].slice(0, 40);
+          });
+        }
+      } catch (_) {}
+    };
+
+    ws.onclose  = () => { setWsStatus("disconnected"); retryRef.current = setTimeout(connect, 4000); };
+    ws.onerror  = () => setWsStatus("disconnected");
+  }, []);
 
   useEffect(() => {
-    if (isPaused) return;
-    const iv = setInterval(() => {
-      setTick(t => t + 1);
-      const st = stateRef.current;
-      st.time += 0.5; st.phaseTimer += 0.5;
+    connect();
+    return () => { clearTimeout(retryRef.current); wsRef.current?.close(); };
+  }, [connect]);
 
-      if (st.phase === 'urban' && st.phaseTimer > 30) { st.phase = 'highway'; st.phaseTimer = 0; }
-      else if (st.phase === 'highway' && st.phaseTimer > 25) { st.phase = st.soc > 0.15 ? 'urban' : 'charge'; st.phaseTimer = 0; }
-      else if (st.phase === 'charge' && st.soc > 0.88) { st.phase = 'urban'; st.phaseTimer = 0; }
+  // ── Vehicle selection ─────────────────────────────────────────────────
+  const selectVehicle = v => {
+    setVehicle(v); setShowDrop(false); setHistory([]); setHealLog([]);
+    if (wsRef.current?.readyState === WebSocket.OPEN)
+      wsRef.current.send(JSON.stringify({ action:"set_vehicle", vehicle_id:v.id }));
+  };
 
-      let current;
-      if (st.phase === 'highway') current = 55 + 14*Math.sin(st.time*0.12) + (Math.random()-0.5)*8;
-      else if (st.phase === 'charge') current = -(2 * (1 - st.soc) * 20 + 5);
-      else current = 22 + 20*Math.sin(st.time*0.18) + 15*Math.max(0,Math.sin(st.time*0.3)) + (Math.random()-0.5)*6;
+  // ── Scenario selection ────────────────────────────────────────────────
+  const selectScenario = sid => {
+    setScenario(sid); setHistory([]); setHealLog([]);
+    if (wsRef.current?.readyState === WebSocket.OPEN)
+      wsRef.current.send(JSON.stringify({ action:"set_scenario", scenario:sid }));
+  };
 
-      st.soc -= current * 0.5 / (3600 * 20); st.soc = Math.max(0.05, Math.min(0.98, st.soc));
-      const heat = current*current*0.025*96/1200, cool = 0.008*(st.temp-25);
-      st.temp += (heat - cool)*0.5 + (Math.random()-0.5)*0.1; st.temp = Math.max(20, Math.min(58, st.temp));
+  // ── Mode switch ───────────────────────────────────────────────────────
+  const switchMode = mode => {
+    setAppMode(mode);
+    if (mode === "live") { setLiveStatus("scanning"); setLiveLog([]); setLiveInfo({}); }
+    if (mode === "demo") { setLiveStatus("idle"); }
+    if (wsRef.current?.readyState === WebSocket.OPEN)
+      wsRef.current.send(JSON.stringify({ action:"set_mode", mode }));
+  };
 
-      const cellV = interpOCV(st.soc) - current/4*0.025;
-      const packV = cellV * 96;
-      const cRate = Math.abs(current)/20;
-      const tempStress = 1/(1+Math.exp(-(st.temp-40)/5));
-      const crStress = Math.min(1,(cRate/2)**1.5);
-      const stress = 0.3*tempStress + 0.3*crStress + 0.2*4*(st.soc-0.5)**2 + 0.2*Math.random()*0.2;
+  // ── Chart data ────────────────────────────────────────────────────────
+  const chartData = useMemo(() => history.slice(-120).map((f, i) => ({
+    i,
+    voltage:     f.packV,
+    current:     f.packI,
+    temperature: f.temp,
+    stress:      f.stress != null ? f.stress * 100 : null,
+    soc:         f.soc,
+  })), [history]);
 
-      let newMode = 'normal';
-      if (stress > 0.85 || st.temp > 50) newMode = 'emergency';
-      else if (stress > 0.6 || st.temp > 42) {
-        newMode = 'healing'; st.warningCount++;
-        if (st.warningCount % 8 === 1) {
-          setHealingActions(prev => [{
-            type: st.temp > 42 ? 'power_limit' : 'micro_rest',
-            reason: st.temp > 42 ? `Thermal protection: ${st.temp.toFixed(1)}°C → power limited to ${Math.round(100 - (st.temp-40)*4)}%` : `Stress relief: index ${stress.toFixed(2)} → micro-rest applied`,
-            priority: st.temp > 42 ? 1 : 3,
-            time: `${Math.floor(st.time/60)}:${String(Math.floor(st.time%60)).padStart(2,'0')}`,
-          }, ...prev].slice(0, 30));
-        }
-      } else if (stress > 0.45) newMode = 'warning';
+  const L   = latest ?? {};
+  const MC  = modeColor(L.mode);
+  const ML  = modeLabel(L.mode);
 
-      setMode(newMode);
-      const point = { time: Math.round(st.time), timeLabel: `${Math.floor(st.time/60)}:${String(Math.floor(st.time%60)).padStart(2,'0')}`, soc: Math.round(st.soc*1000)/10, voltage: Math.round(packV*10)/10, current: Math.round(current*10)/10, temperature: Math.round(st.temp*10)/10, cellV: Math.round(cellV*1000)/1000, power: Math.round(packV*current/100)/10, stress: Math.round(stress*1000)/1000, phase: st.phase };
-      setData(prev => [...prev.slice(-180), point]);
-    }, 600);
-    return () => clearInterval(iv);
-  }, [isPaused]);
+  const tabCfg = {
+    voltage:     { key:"voltage",     label:"Pack Voltage",     unit:"V",   color:C.blue,   refV:null, refL:null   },
+    current:     { key:"current",     label:"Pack Current",     unit:"A",   color:C.amber,  refV:null, refL:null   },
+    temperature: { key:"temperature", label:"Cell Temperature", unit:"°C",  color:C.red,    refV:40,   refL:"40°C" },
+    stress:      { key:"stress",      label:"Stress Index",     unit:"%",   color:C.purple, refV:60,   refL:"60%"  },
+  };
+  const tc = tabCfg[tab];
 
-  const modeStyle = MODE_STYLES[mode] || MODE_STYLES.normal;
-  const chartData = data.slice(-90);
-  const chartKey = activeChart === 'power' ? 'power' : activeChart;
+  const wsInd = {
+    live:         { c:C.green, l:"LIVE"       },
+    connecting:   { c:C.amber, l:"CONNECTING" },
+    disconnected: { c:C.red,   l:"OFFLINE"    },
+  }[wsStatus];
 
+  const isLFP  = vehicle.sub.includes("LFP");
+  const activeSc = SCENARIOS.find(s => s.id === scenario) ?? SCENARIOS[0];
+
+  // ─────────────────────────────────────────────────────────────────────
   return (
-    <div style={{fontFamily:'-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',color:'#e2e8f0',background:'#020617',minHeight:'100vh',padding:'0'}}>
-      {/* ─── Top Bar ─── */}
-      <div style={{padding:'12px 20px',display:'flex',alignItems:'center',justifyContent:'space-between',borderBottom:'1px solid #0f172a',background:'#0a0f1c'}}>
-        <div style={{display:'flex',alignItems:'center',gap:12}}>
-          <div style={{display:'flex',alignItems:'center',gap:6}}>
-            <Shield size={18} color="#3b82f6" strokeWidth={2}/>
-            <span style={{fontSize:16,fontWeight:600,letterSpacing:-0.3,color:'#f1f5f9'}}>VoltGuard</span>
-            <span style={{fontSize:10,color:'#3b82f6',background:'#172554',padding:'2px 6px',borderRadius:4,fontWeight:500}}>BMS v2.1</span>
+    <div style={{ fontFamily:SANS, background:C.bg, color:C.text, minHeight:"100vh", display:"flex", flexDirection:"column" }}>
+      <style>{`
+        *, *::before, *::after { box-sizing:border-box; margin:0; padding:0; }
+        body { background:${C.bg}; overflow-x:hidden; }
+        ::-webkit-scrollbar { width:4px; }
+        ::-webkit-scrollbar-track { background:${C.surface}; }
+        ::-webkit-scrollbar-thumb { background:${C.border}; border-radius:2px; }
+        @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.3} }
+        @keyframes scan  { 0%{opacity:0.4} 50%{opacity:1} 100%{opacity:0.4} }
+        button { font-family:${SANS}; }
+      `}</style>
+
+      {/* ── HEADER ──────────────────────────────────────────────────────── */}
+      <header style={{
+        display:"flex", alignItems:"center", justifyContent:"space-between",
+        padding:"0 18px", height:50, flexShrink:0,
+        background:C.surface, borderBottom:`1px solid ${C.border}`,
+      }}>
+        {/* Left: brand + vehicle + mode toggle */}
+        <div style={{ display:"flex", alignItems:"center", gap:14 }}>
+
+          {/* Brand */}
+          <div style={{ display:"flex", alignItems:"center", gap:7 }}>
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none">
+              <rect x="1" y="5" width="16" height="10" rx="2" stroke={C.blue} strokeWidth="1.5"/>
+              <rect x="3" y="7.5" width="6" height="5" rx="1" fill={C.blue}/>
+              <rect x="17" y="8.5" width="2" height="3" rx="0.5" fill={C.muted}/>
+            </svg>
+            <span style={{ fontSize:14, fontWeight:700, letterSpacing:"-0.02em" }}>VoltGuard BMS</span>
+            <span style={{ fontSize:9, color:C.muted, background:C.card, border:`1px solid ${C.border}`, padding:"1px 5px", borderRadius:3, letterSpacing:"0.05em" }}>v2.1</span>
           </div>
-          <div style={{width:1,height:20,background:'#1e293b',margin:'0 4px'}}/>
-          <div style={{display:'flex',alignItems:'center',gap:6,padding:'4px 10px',background:'#0f172a',borderRadius:6,border:'1px solid #1e293b'}}>
-            <Radio size={12} color="#64748b"/>
-            <span style={{fontSize:12,color:'#94a3b8'}}>EV-7200 Pack</span>
-            <ChevronDown size={12} color="#64748b"/>
+
+          <div style={{ width:1, height:22, background:C.border }}/>
+
+          {/* Vehicle selector */}
+          <div style={{ position:"relative" }}>
+            <button onClick={() => setShowDrop(v => !v)} style={{
+              display:"flex", alignItems:"center", gap:7,
+              padding:"5px 10px", background:C.card,
+              border:`1px solid ${showDrop ? C.bordHi : C.border}`,
+              borderRadius:5, color:C.text, fontSize:11, cursor:"pointer",
+            }}>
+              <span style={{ color:C.muted, fontSize:9, textTransform:"uppercase", letterSpacing:"0.05em" }}>Vehicle</span>
+              <span style={{ fontWeight:600 }}>{vehicle.name}</span>
+              <span style={{ color:C.muted, fontSize:9 }}>{vehicle.sub}</span>
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                <path d="M1 3l4 4 4-4" stroke={C.muted} strokeWidth="1.5" strokeLinecap="round"/>
+              </svg>
+            </button>
+
+            {showDrop && (
+              <div style={{
+                position:"absolute", top:"calc(100% + 4px)", left:0, zIndex:200,
+                background:C.card, border:`1px solid ${C.bordHi}`, borderRadius:6,
+                minWidth:300, boxShadow:"0 8px 32px rgba(0,0,0,0.6)", overflow:"hidden",
+              }}>
+                {["car","scooter"].map(type => (
+                  <div key={type}>
+                    <div style={{ padding:"5px 12px", fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.08em", background:C.surface, borderBottom:`1px solid ${C.border}` }}>
+                      {type === "car" ? "Electric Cars" : "Electric Two-Wheelers"}
+                    </div>
+                    {VEHICLES.filter(v => v.type === type).map(v => (
+                      <div key={v.id} onClick={() => selectVehicle(v)}
+                        style={{
+                          display:"flex", justifyContent:"space-between", alignItems:"center",
+                          padding:"8px 12px", cursor:"pointer",
+                          background: v.id === vehicle.id ? C.cardHi : "transparent",
+                          borderBottom:`1px solid ${C.border}`,
+                        }}
+                        onMouseEnter={e => e.currentTarget.style.background = C.cardHi}
+                        onMouseLeave={e => e.currentTarget.style.background = v.id===vehicle.id ? C.cardHi : "transparent"}
+                      >
+                        <div>
+                          <div style={{ fontSize:12, fontWeight:600, color: v.id===vehicle.id ? C.blue : C.text }}>{v.name}</div>
+                          <div style={{ fontSize:9, color:C.muted, marginTop:1 }}>{v.sub}</div>
+                        </div>
+                        {v.id===vehicle.id && <div style={{ width:5, height:5, borderRadius:"50%", background:C.blue }}/>}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div style={{ width:1, height:22, background:C.border }}/>
+
+          {/* DEMO / LIVE toggle */}
+          <div style={{ display:"flex", borderRadius:4, border:`1px solid ${C.border}`, overflow:"hidden" }}>
+            {[
+              { m:"demo", l:"DEMO" },
+              { m:"live", l:"LIVE" },
+            ].map(({ m, l }) => {
+              const isActive = appMode === m;
+              const liveColor = liveStatus === "connected" ? C.green : C.amber;
+              return (
+                <button key={m} onClick={() => switchMode(m)} style={{
+                  padding:"4px 14px", fontSize:9, fontWeight:700, letterSpacing:"0.07em",
+                  background: isActive ? C.card : "transparent",
+                  color: isActive ? (m === "live" ? liveColor : C.blue) : C.dim,
+                  border:"none",
+                  borderRight: m === "demo" ? `1px solid ${C.border}` : "none",
+                  cursor:"pointer",
+                }}>
+                  {l}
+                </button>
+              );
+            })}
           </div>
         </div>
-        <div style={{display:'flex',alignItems:'center',gap:12}}>
-          <div style={{display:'flex',alignItems:'center',gap:6,padding:'5px 12px',borderRadius:6,background:modeStyle.bg,border:`1px solid ${modeStyle.border}`}}>
-            <div style={{width:7,height:7,borderRadius:'50%',background:modeStyle.text,boxShadow:`0 0 8px ${modeStyle.text}60`,animation: mode !== 'normal' ? 'pulse 1.5s infinite' : 'none'}}/>
-            <span style={{fontSize:12,fontWeight:500,color:modeStyle.text}}>{modeStyle.label}</span>
+
+        {/* Right: WS status + clock */}
+        <div style={{ display:"flex", alignItems:"center", gap:14 }}>
+          <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+            <Dot color={wsInd.c} pulse={wsStatus==="live"}/>
+            <span style={{ fontSize:10, color:wsInd.c, fontFamily:MONO, letterSpacing:"0.05em" }}>{wsInd.l}</span>
+            {L.dataSource && wsStatus==="live" &&
+              <span style={{ fontSize:9, color:C.muted }}>— {L.dataSource}</span>}
           </div>
-          <button onClick={() => setIsPaused(p => !p)} style={{padding:'5px 10px',background:'#0f172a',border:'1px solid #1e293b',borderRadius:6,color:'#94a3b8',fontSize:11,cursor:'pointer',display:'flex',alignItems:'center',gap:4}}>
-            {isPaused ? <Activity size={12}/> : <span style={{width:8,height:8,border:'2px solid #94a3b8',borderRadius:2}}/>}
-            {isPaused ? 'Resume' : 'Pause'}
+          <div style={{ width:1, height:18, background:C.border }}/>
+          <span style={{ fontSize:11, color:C.muted, fontFamily:MONO }}>{clockStr} IST</span>
+        </div>
+      </header>
+
+      {/* ── SCENARIO BAR / LIVE CONNECTION BAR ───────────────────────────── */}
+      {appMode === "demo" ? (
+        <div style={{
+          height:46, background:C.surface, borderBottom:`1px solid ${C.border}`,
+          display:"flex", alignItems:"center", gap:6, padding:"0 14px", flexShrink:0,
+        }}>
+          <span style={{ fontSize:8, color:C.dim, textTransform:"uppercase", letterSpacing:"0.09em", marginRight:6, whiteSpace:"nowrap" }}>
+            Driving Scenario
+          </span>
+          {SCENARIOS.map(s => {
+            const active = scenario === s.id;
+            return (
+              <button key={s.id} onClick={() => selectScenario(s.id)} style={{
+                display:"flex", flexDirection:"column", alignItems:"flex-start",
+                padding:"5px 12px", borderRadius:4, cursor:"pointer",
+                background: active ? `${s.color}15` : "transparent",
+                border:`1px solid ${active ? s.color+"55" : C.border}`,
+                transition:"all 0.15s",
+              }}>
+                <span style={{ fontSize:10, fontWeight:600, color: active ? s.color : C.muted, lineHeight:1.3 }}>
+                  {s.label}
+                </span>
+                <span style={{ fontSize:8, color:C.dim, lineHeight:1 }}>{s.desc}</span>
+              </button>
+            );
+          })}
+
+          <div style={{ flex:1 }}/>
+
+          {/* Connect real vehicle button */}
+          <button onClick={() => switchMode("live")} style={{
+            display:"flex", alignItems:"center", gap:7,
+            padding:"6px 14px", borderRadius:4, cursor:"pointer",
+            background:"transparent",
+            border:`1px solid ${C.bordHi}`, color:C.text, fontSize:10, fontWeight:600,
+          }}>
+            <svg width="12" height="12" viewBox="0 0 14 14" fill="none">
+              <circle cx="7" cy="7" r="6" stroke={C.muted} strokeWidth="1.3"/>
+              <circle cx="7" cy="7" r="3" fill={C.green}/>
+              <circle cx="7" cy="7" r="1.2" fill={C.bg}/>
+            </svg>
+            Connect Real Vehicle
+            <svg width="8" height="8" viewBox="0 0 8 8" fill="none">
+              <path d="M1 4h6M4 1l3 3-3 3" stroke={C.muted} strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
           </button>
         </div>
-      </div>
+      ) : (
+        /* Live mode connection bar */
+        <div style={{
+          height:46, borderBottom:`1px solid ${C.border}`,
+          background: liveStatus === "connected" ? `${C.green}09` : `${C.amber}09`,
+          display:"flex", alignItems:"center", gap:10, padding:"0 14px", flexShrink:0,
+        }}>
+          <Dot
+            color={liveStatus === "connected" ? C.green : C.amber}
+            pulse={liveStatus !== "connected"}
+          />
+          <div style={{ display:"flex", flexDirection:"column", gap:2 }}>
+            <span style={{ fontSize:10, fontWeight:600, color: liveStatus==="connected" ? C.green : C.amber }}>
+              {liveStatus === "scanning"  && "Scanning for vehicle ECU..."}
+              {liveStatus === "waiting"   && "Waiting — connect OBD2 adapter or CAN interface to vehicle port"}
+              {liveStatus === "connected" && `ECU Connected  ·  ${liveInfo.protocol ?? "OBD2"}  ·  ${liveInfo.port ?? ""}`}
+              {liveStatus === "idle"      && "Live Mode"}
+            </span>
+            {liveLog.length > 0 && (
+              <span style={{ fontSize:8, color:C.dim, fontFamily:MONO }}>
+                {liveLog[liveLog.length - 1]}
+              </span>
+            )}
+          </div>
 
-      <style>{`@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.5}}`}</style>
+          {liveStatus === "connected" && liveInfo.baud_rate > 0 && (
+            <span style={{ fontSize:9, color:C.muted, fontFamily:MONO, marginLeft:8 }}>
+              {liveInfo.baud_rate.toLocaleString()} bps
+            </span>
+          )}
 
-      <div style={{padding:'16px 20px',display:'grid',gridTemplateColumns:'220px 1fr 280px',gap:16,minHeight:0}}>
-        {/* ─── Left Column ─── */}
-        <div style={{display:'flex',flexDirection:'column',gap:12}}>
-          <div style={{background:'#0f172a',borderRadius:12,border:'1px solid #1e293b',padding:'16px 12px',textAlign:'center'}}>
-            <SocGauge value={latest.soc || 70} health={Math.round(health)}/>
-            <div style={{display:'flex',justifyContent:'center',gap:16,marginTop:8}}>
-              <div><div style={{fontSize:10,color:'#64748b'}}>Range</div><div style={{fontSize:15,fontWeight:500,fontVariantNumeric:'tabular-nums'}}>{range} km</div></div>
-              <div style={{width:1,background:'#1e293b'}}/>
-              <div><div style={{fontSize:10,color:'#64748b'}}>Energy</div><div style={{fontSize:15,fontWeight:500,fontVariantNumeric:'tabular-nums'}}>{Math.round(latest.soc/100*69*10)/10} kWh</div></div>
+          {liveStatus === "waiting" && (
+            <div style={{ display:"flex", gap:8, marginLeft:8 }}>
+              {["OBD2 ELM327", "CAN J1939", "SocketCAN"].map((p, i) => (
+                <span key={p} style={{
+                  fontSize:8, color:C.dim, fontFamily:MONO,
+                  padding:"1px 6px", borderRadius:3,
+                  background:C.card, border:`1px solid ${C.border}`,
+                  animation:`scan ${1.5+i*0.4}s ease-in-out infinite`,
+                }}>
+                  {p}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div style={{ flex:1 }}/>
+
+          <span style={{ fontSize:9, color:C.dim }}>
+            {liveStatus !== "connected" && "NASA reference data streaming while waiting"}
+          </span>
+
+          <button onClick={() => switchMode("demo")} style={{
+            padding:"4px 12px", background:"transparent",
+            border:`1px solid ${C.border}`, borderRadius:4,
+            cursor:"pointer", color:C.muted, fontSize:10,
+          }}>
+            Back to Demo
+          </button>
+        </div>
+      )}
+
+      {/* System mode alert strip */}
+      {L.mode && L.mode !== "normal" && (
+        <div style={{
+          background:`${MC}12`, borderBottom:`1px solid ${MC}35`,
+          padding:"5px 18px", display:"flex", alignItems:"center", gap:10, flexShrink:0,
+        }}>
+          <Dot color={MC}/>
+          <span style={{ fontSize:11, color:MC, fontWeight:600, textTransform:"uppercase", letterSpacing:"0.06em" }}>
+            AI System Mode: {ML}
+          </span>
+          {L.actions?.[0] && <span style={{ fontSize:10, color:C.muted }}>— {L.actions[0]}</span>}
+        </div>
+      )}
+
+      {showDrop && <div style={{ position:"fixed", inset:0, zIndex:199 }} onClick={() => setShowDrop(false)}/>}
+
+      {/* ── MAIN GRID ────────────────────────────────────────────────────── */}
+      <div style={{
+        flex:1, display:"grid",
+        gridTemplateColumns:"216px 1fr 284px",
+        gap:10, padding:"10px 14px",
+        overflow:"hidden",
+      }}>
+
+        {/* ═══ LEFT ════════════════════════════════════════════════════════ */}
+        <div style={{ display:"flex", flexDirection:"column", gap:8, overflow:"hidden" }}>
+
+          {/* SoC Gauge */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, padding:"12px 8px 8px" }}>
+            <SoCGauge soc={L.soc ?? 0} soh={L.soh ?? 100}/>
+            <div style={{ display:"flex", gap:5, marginTop:8, padding:"0 4px" }}>
+              <div style={{ flex:1, textAlign:"center", padding:"5px 3px", background:C.surface, borderRadius:4 }}>
+                <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.05em" }}>Energy</div>
+                <div style={{ fontSize:13, fontWeight:700, fontFamily:MONO, color:C.text, marginTop:2 }}>
+                  {fmt(L.energyKwh,1)}<span style={{ fontSize:9, color:C.muted }}> kWh</span>
+                </div>
+              </div>
+              <div style={{ flex:1, textAlign:"center", padding:"5px 3px", background:C.surface, borderRadius:4 }}>
+                <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.05em" }}>Range</div>
+                <div style={{ fontSize:13, fontWeight:700, fontFamily:MONO, color:C.text, marginTop:2 }}>
+                  {fmtI(L.rangeKm)}<span style={{ fontSize:9, color:C.muted }}> km</span>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div style={{display:'flex',flexDirection:'column',gap:6}}>
-            <MetricCard icon={Thermometer} label="Pack temp" value={latest.temperature || 30} unit="°C" color={latest.temperature > 40 ? '#ef4444' : '#3b82f6'} small/>
-            <MetricCard icon={Zap} label="Power" value={Math.abs(latest.power || 0)} unit="kW" color="#f59e0b" small/>
-            <MetricCard icon={Activity} label="Current" value={latest.current || 0} unit="A" color="#8b5cf6" small/>
-            <MetricCard icon={Gauge} label="Pack V" value={latest.voltage || 350} unit="V" color="#10b981" small/>
+          {/* Pack measurements */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, padding:9 }}>
+            <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em", marginBottom:7 }}>
+              Pack Measurements
+            </div>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:5 }}>
+              <Metric label="Voltage"     value={fmt(L.packV,1)} unit="V"  color={C.blue}/>
+              <Metric label="Current"     value={fmt(L.packI,1)} unit="A"  color={L.packI>0?C.amber:C.teal}/>
+              <Metric label="Power (|kW|)" value={L.packV!=null&&L.packI!=null ? fmt(Math.abs(L.packV*L.packI/1000),2):"—"} unit="kW" color={C.purple}/>
+              <Metric label="Temperature" value={fmt(L.temp,1)} unit="°C" color={L.temp>42?C.red:L.temp>35?C.amber:C.text}/>
+            </div>
           </div>
 
-          <div style={{background:'#0f172a',borderRadius:10,border:'1px solid #1e293b',padding:'12px'}}>
-            <div style={{fontSize:11,color:'#64748b',marginBottom:8,letterSpacing:0.3,textTransform:'uppercase',display:'flex',alignItems:'center',gap:5}}>
-              <Cpu size={12}/> Cell voltages
+          {/* Battery health */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, padding:9 }}>
+            <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em", marginBottom:7 }}>
+              Battery Health
             </div>
-            <CellGrid cells={cells}/>
+            <BarMetric label="State of Health (SoH)" value={L.soh??100} max={100} color={C.green} valueLabel={`${fmt(L.soh,1)} %`}/>
+            <BarMetric label="Available Power" value={L.powerLim??100} max={100} color={L.powerLim<80?C.amber:C.blue} valueLabel={`${fmt(L.powerLim,0)} %`}/>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:5, marginTop:5 }}>
+              <div style={{ padding:"5px 7px", background:C.surface, borderRadius:4 }}>
+                <div style={{ fontSize:8, color:C.muted }}>Cycles</div>
+                <div style={{ fontSize:12, fontFamily:MONO, color:C.text, marginTop:2 }}>{fmt(L.cycles,1)}</div>
+              </div>
+              <div style={{ padding:"5px 7px", background:C.surface, borderRadius:4 }}>
+                <div style={{ fontSize:8, color:C.muted }}>Ah Throughput</div>
+                <div style={{ fontSize:12, fontFamily:MONO, color:C.text, marginTop:2 }}>{fmt(L.ahTotal,2)}</div>
+              </div>
+            </div>
+          </div>
+
+          {/* Cell voltage array */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, padding:9, flex:1, overflow:"hidden" }}>
+            <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em", marginBottom:7 }}>
+              Cell Voltages — 12 representative cells
+            </div>
+            <CellGrid cells={L.cellV??[]} minV={isLFP?2.5:2.5} maxV={isLFP?3.65:4.2}/>
+            {L.cellV?.length > 0 && (
+              <div style={{ display:"flex", justifyContent:"space-between", marginTop:6, fontSize:9, color:C.muted, fontFamily:MONO }}>
+                <span>Min {Math.min(...L.cellV).toFixed(3)}V</span>
+                <span>Max {Math.max(...L.cellV).toFixed(3)}V</span>
+                <span>Δ {((Math.max(...L.cellV)-Math.min(...L.cellV))*1000).toFixed(1)}mV</span>
+              </div>
+            )}
           </div>
         </div>
 
-        {/* ─── Center Column ─── */}
-        <div style={{display:'flex',flexDirection:'column',gap:12}}>
-          {/* Chart tabs */}
-          <div style={{background:'#0f172a',borderRadius:12,border:'1px solid #1e293b',overflow:'hidden'}}>
-            <div style={{display:'flex',borderBottom:'1px solid #1e293b'}}>
-              {[{k:'voltage',l:'Voltage'},{k:'current',l:'Current'},{k:'temperature',l:'Temperature'},{k:'power',l:'Power'},{k:'stress',l:'Stress'}].map(({k,l}) => (
-                <button key={k} onClick={() => setActiveChart(k)} style={{flex:1,padding:'10px 8px',fontSize:12,fontWeight:activeChart===k?500:400,color:activeChart===k?CHART_COLORS[k]:'#64748b',background:activeChart===k?'#0a0f1c':'transparent',border:'none',borderBottom:activeChart===k?`2px solid ${CHART_COLORS[k]}`:'2px solid transparent',cursor:'pointer',transition:'all 0.15s'}}>
-                  {l}
+        {/* ═══ CENTER ══════════════════════════════════════════════════════ */}
+        <div style={{ display:"flex", flexDirection:"column", gap:8, overflow:"hidden" }}>
+
+          {/* Tabbed waveform chart */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, display:"flex", flexDirection:"column", flex:2.2, overflow:"hidden" }}>
+            <div style={{ display:"flex", borderBottom:`1px solid ${C.border}`, flexShrink:0 }}>
+              {Object.entries(tabCfg).map(([k, cfg]) => (
+                <button key={k} onClick={() => setTab(k)} style={{
+                  flex:1, padding:"8px 4px", fontSize:10,
+                  fontWeight: tab===k ? 700 : 400,
+                  color:      tab===k ? cfg.color : C.muted,
+                  background:"transparent", border:"none",
+                  borderBottom: tab===k ? `2px solid ${cfg.color}` : "2px solid transparent",
+                  cursor:"pointer",
+                }}>
+                  {cfg.label}
                 </button>
               ))}
             </div>
-            <div style={{padding:'12px 8px 4px'}}>
-              <ResponsiveContainer width="100%" height={220}>
-                <AreaChart data={chartData} margin={{top:5,right:10,left:-15,bottom:0}}>
-                  <defs>
-                    <linearGradient id={`grad-${chartKey}`} x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor={CHART_COLORS[chartKey]} stopOpacity={0.25}/>
-                      <stop offset="95%" stopColor={CHART_COLORS[chartKey]} stopOpacity={0}/>
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false}/>
-                  <XAxis dataKey="timeLabel" tick={{fontSize:10,fill:'#475569'}} tickLine={false} axisLine={{stroke:'#1e293b'}} interval={14}/>
-                  <YAxis tick={{fontSize:10,fill:'#475569'}} tickLine={false} axisLine={false} domain={chartKey==='stress'?[0,1]:'auto'}/>
-                  <Tooltip contentStyle={{background:'#1e293b',border:'1px solid #334155',borderRadius:8,fontSize:12}} labelStyle={{color:'#94a3b8'}} itemStyle={{color:CHART_COLORS[chartKey]}}/>
-                  {chartKey === 'temperature' && <ReferenceLine y={40} stroke="#ef444480" strokeDasharray="5 5" label={{value:'Warning',fill:'#ef4444',fontSize:10,position:'right'}}/>}
-                  {chartKey === 'stress' && <ReferenceLine y={0.6} stroke="#f59e0b80" strokeDasharray="5 5"/>}
-                  <Area type="monotone" dataKey={chartKey} stroke={CHART_COLORS[chartKey]} fill={`url(#grad-${chartKey})`} strokeWidth={1.8} dot={false} animationDuration={300}/>
-                </AreaChart>
+            <div style={{ flex:1, display:"flex", minHeight:0 }}>
+              <div style={{
+                writingMode:"vertical-rl", transform:"rotate(180deg)",
+                fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em",
+                padding:"6px 3px", flexShrink:0, textAlign:"center",
+              }}>
+                {tc.label} ({tc.unit})
+              </div>
+              <div style={{ flex:1, minWidth:0, minHeight:200, padding:"6px 6px 4px 0" }}>
+                <ResponsiveContainer width="100%" height="100%" minHeight={200}>
+                  <AreaChart data={chartData} margin={{ top:8, right:6, left:-6, bottom:0 }}>
+                    <defs>
+                      <linearGradient id="wg" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%"  stopColor={tc.color} stopOpacity={0.18}/>
+                        <stop offset="90%" stopColor={tc.color} stopOpacity={0}/>
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="2 5" stroke={C.border} vertical={false}/>
+                    <XAxis dataKey="i" tick={false} axisLine={{ stroke:C.border }} tickLine={false}/>
+                    <YAxis tick={{ fontSize:9, fill:C.muted }} tickLine={false} axisLine={false}
+                      domain={tc.key==="stress" ? [0,100] : ['auto', 'auto']}
+                      padding={{ top:8, bottom:4 }} width={38}/>
+                    <Tooltip content={<ChartTip unit={tc.unit}/>}/>
+                    {tc.refV!=null && (
+                      <ReferenceLine y={tc.refV} stroke={`${C.amber}70`} strokeDasharray="4 4"
+                        label={{ value:tc.refL, fill:C.amber, fontSize:8, position:"right" }}/>
+                    )}
+                    <Area type="monotone" dataKey={tc.key} stroke={tc.color} fill="url(#wg)"
+                      strokeWidth={1.8} dot={false} isAnimationActive={false} connectNulls/>
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </div>
+
+          {/* SoC + Temperature dual trend */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, flex:1.2, display:"flex", flexDirection:"column", overflow:"hidden" }}>
+            <div style={{ padding:"7px 12px", borderBottom:`1px solid ${C.border}`, display:"flex", alignItems:"center", justifyContent:"space-between", flexShrink:0 }}>
+              <span style={{ fontSize:9, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em" }}>
+                SoC &amp; Temperature Trend
+              </span>
+              <div style={{ display:"flex", gap:14 }}>
+                {[{ c:C.green, l:"SoC (%)" },{ c:C.red, l:"Temp (°C)" }].map(({ c,l }) => (
+                  <div key={l} style={{ display:"flex", alignItems:"center", gap:4 }}>
+                    <div style={{ width:14, height:2, background:c }}/>
+                    <span style={{ fontSize:9, color:C.muted }}>{l}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div style={{ flex:1, padding:"4px 6px 4px 0", minHeight:0 }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={chartData} margin={{ top:4, right:6, left:-6, bottom:0 }}>
+                  <CartesianGrid strokeDasharray="2 5" stroke={C.border} vertical={false}/>
+                  <XAxis dataKey="i" tick={false} axisLine={{ stroke:C.border }} tickLine={false}/>
+                  <YAxis yAxisId="soc" domain={[0,100]} tick={{ fontSize:9, fill:C.muted }} tickLine={false} axisLine={false} width={34}/>
+                  <YAxis yAxisId="tmp" orientation="right" tick={{ fontSize:9, fill:C.muted }} tickLine={false} axisLine={false} width={34}/>
+                  <Tooltip content={<ChartTip unit=""/>}/>
+                  <Line yAxisId="soc" type="monotone" dataKey="soc"         stroke={C.green} strokeWidth={1.5} dot={false} isAnimationActive={false}/>
+                  <Line yAxisId="tmp" type="monotone" dataKey="temperature" stroke={C.red}   strokeWidth={1.5} dot={false} isAnimationActive={false}/>
+                </LineChart>
               </ResponsiveContainer>
             </div>
           </div>
-
-          {/* SoC & Temp dual chart */}
-          <div style={{background:'#0f172a',borderRadius:12,border:'1px solid #1e293b',padding:'12px 8px 4px'}}>
-            <div style={{fontSize:11,color:'#64748b',padding:'0 8px 8px',letterSpacing:0.3,textTransform:'uppercase'}}>SoC & thermal trend</div>
-            <ResponsiveContainer width="100%" height={150}>
-              <LineChart data={chartData} margin={{top:5,right:10,left:-15,bottom:0}}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false}/>
-                <XAxis dataKey="timeLabel" tick={{fontSize:10,fill:'#475569'}} tickLine={false} axisLine={{stroke:'#1e293b'}} interval={14}/>
-                <YAxis yAxisId="soc" tick={{fontSize:10,fill:'#475569'}} tickLine={false} axisLine={false} domain={[0,100]}/>
-                <YAxis yAxisId="temp" orientation="right" tick={{fontSize:10,fill:'#475569'}} tickLine={false} axisLine={false}/>
-                <Tooltip contentStyle={{background:'#1e293b',border:'1px solid #334155',borderRadius:8,fontSize:12}} labelStyle={{color:'#94a3b8'}}/>
-                <Line yAxisId="soc" type="monotone" dataKey="soc" stroke="#10b981" strokeWidth={1.5} dot={false} name="SoC %"/>
-                <Line yAxisId="temp" type="monotone" dataKey="temperature" stroke="#ef4444" strokeWidth={1.5} dot={false} name="Temp °C"/>
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
         </div>
 
-        {/* ─── Right Column ─── */}
-        <div style={{display:'flex',flexDirection:'column',gap:12}}>
-          {/* Prediction Panel */}
-          <div style={{background:'#0f172a',borderRadius:12,border:'1px solid #1e293b',padding:14}}>
-            <div style={{fontSize:11,color:'#64748b',marginBottom:12,letterSpacing:0.3,textTransform:'uppercase',display:'flex',alignItems:'center',gap:5}}>
-              <TrendingUp size={12}/> ML predictions
-            </div>
-            <div style={{display:'flex',flexDirection:'column',gap:10}}>
-              <div>
-                <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:4}}>
-                  <span style={{fontSize:12,color:'#94a3b8'}}>Stress index</span>
-                  <span style={{fontSize:14,fontWeight:500,fontVariantNumeric:'tabular-nums',color: latest.stress > 0.6 ? '#f59e0b' : latest.stress > 0.85 ? '#ef4444' : '#10b981'}}>{((latest.stress || 0)*100).toFixed(1)}%</span>
-                </div>
-                <div style={{height:6,background:'#1e293b',borderRadius:3,overflow:'hidden'}}>
-                  <div style={{height:'100%',width:`${Math.min(100,(latest.stress||0)*100)}%`,background: latest.stress > 0.6 ? (latest.stress > 0.85 ? '#ef4444' : '#f59e0b') : '#10b981',borderRadius:3,transition:'width 0.3s'}}/>
-                </div>
-              </div>
-              <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:8}}>
-                <div style={{padding:10,background:'#0a0f1c',borderRadius:8}}>
-                  <div style={{fontSize:10,color:'#64748b',marginBottom:3}}>Temp +60s</div>
-                  <div style={{fontSize:16,fontWeight:500,fontVariantNumeric:'tabular-nums',color: predTemp > 42 ? '#f59e0b' : '#e2e8f0'}}>{predTemp}°C</div>
-                </div>
-                <div style={{padding:10,background:'#0a0f1c',borderRadius:8}}>
-                  <div style={{fontSize:10,color:'#64748b',marginBottom:3}}>RUL est.</div>
-                  <div style={{fontSize:16,fontWeight:500,fontVariantNumeric:'tabular-nums'}}>{rul.toLocaleString()}</div>
-                  <div style={{fontSize:9,color:'#64748b'}}>cycles</div>
-                </div>
-              </div>
-              <div style={{padding:10,background:'#0a0f1c',borderRadius:8}}>
-                <div style={{fontSize:10,color:'#64748b',marginBottom:3}}>Battery health (SoH)</div>
-                <div style={{display:'flex',alignItems:'baseline',gap:4}}>
-                  <span style={{fontSize:20,fontWeight:500,color:'#10b981',fontVariantNumeric:'tabular-nums'}}>{Math.round(health)}</span>
-                  <span style={{fontSize:12,color:'#64748b'}}>%</span>
-                </div>
-                <div style={{height:4,background:'#1e293b',borderRadius:2,marginTop:6}}>
-                  <div style={{height:'100%',width:`${health}%`,background:'#10b981',borderRadius:2}}/>
-                </div>
-              </div>
-            </div>
-          </div>
+        {/* ═══ RIGHT ═══════════════════════════════════════════════════════ */}
+        <div style={{ display:"flex", flexDirection:"column", gap:8, overflow:"hidden" }}>
 
-          {/* EKF Panel */}
-          <div style={{background:'#0f172a',borderRadius:12,border:'1px solid #1e293b',padding:14}}>
-            <div style={{fontSize:11,color:'#64748b',marginBottom:10,letterSpacing:0.3,textTransform:'uppercase',display:'flex',alignItems:'center',gap:5}}>
-              <Waves size={12}/> EKF estimation
+          {/* System mode */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, padding:"10px 12px", flexShrink:0 }}>
+            <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em", marginBottom:7 }}>
+              System Mode
+              {appMode === "demo" && (
+                <span style={{ color:activeSc.color, marginLeft:8, fontWeight:600 }}>
+                  · {activeSc.label}
+                </span>
+              )}
+              {appMode === "live" && (
+                <span style={{ color: liveStatus==="connected" ? C.green : C.amber, marginLeft:8, fontWeight:600 }}>
+                  · {liveStatus === "connected" ? `LIVE ${liveInfo.protocol ?? ""}` : "LIVE — WAITING"}
+                </span>
+              )}
             </div>
-            <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:8}}>
+            <div style={{
+              display:"flex", alignItems:"center", gap:9,
+              padding:"9px 11px", borderRadius:5,
+              background:`${MC}10`, border:`1px solid ${MC}35`,
+            }}>
+              <Dot color={MC} pulse={L.mode !== "normal"}/>
+              <div>
+                <div style={{ fontSize:13, fontWeight:700, color:MC }}>{ML}</div>
+                {L.actions?.[0] && <div style={{ fontSize:9, color:C.muted, marginTop:1 }}>{L.actions[0]}</div>}
+              </div>
+            </div>
+            <div style={{ display:"flex", gap:5, marginTop:7 }}>
               {[
-                {l:'OCV',v:`${interpOCV((latest.soc||70)/100).toFixed(2)} V`},
-                {l:'IR drop',v:`${((latest.current||0)/4*0.025).toFixed(3)} V`},
-                {l:'Confidence',v:'96.2%'},
-                {l:'Innovation',v:`${(Math.random()*0.004-0.002).toFixed(4)} V`},
-              ].map(({l,v}) => (
-                <div key={l} style={{padding:'6px 8px'}}>
-                  <div style={{fontSize:10,color:'#475569'}}>{l}</div>
-                  <div style={{fontSize:13,fontWeight:500,fontVariantNumeric:'tabular-nums',color:'#cbd5e1'}}>{v}</div>
+                { l:"Balancing", a:L.balancing,           c:C.teal   },
+                { l:"Micro-Rest",a:L.microRest,           c:C.purple },
+                { l:"Cooling+",  a:(L.cooling??0)>0.7,   c:C.blue   },
+              ].map(({ l,a,c }) => (
+                <div key={l} style={{
+                  flex:1, padding:"4px 3px", textAlign:"center",
+                  background: a ? `${c}15` : C.surface,
+                  border:`1px solid ${a ? c+"45" : C.border}`,
+                  borderRadius:3, fontSize:8, color:a?c:C.dim,
+                  textTransform:"uppercase", letterSpacing:"0.04em",
+                }}>
+                  {l}
                 </div>
               ))}
             </div>
           </div>
 
-          {/* Self-healing Log */}
-          <div style={{background:'#0f172a',borderRadius:12,border:'1px solid #1e293b',overflow:'hidden',flex:1}}>
-            <div style={{padding:'12px 14px',borderBottom:'1px solid #1e293b',display:'flex',alignItems:'center',justifyContent:'space-between'}}>
-              <div style={{fontSize:11,color:'#64748b',letterSpacing:0.3,textTransform:'uppercase',display:'flex',alignItems:'center',gap:5}}>
-                <Heart size={12}/> Healing actions
+          {/* AI Predictive Engine */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, padding:"10px 12px", flexShrink:0 }}>
+            <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em", marginBottom:9 }}>
+              AI Predictive Engine
+              <span style={{ color:C.dim, fontWeight:400 }}> · XGBoost (4 models)</span>
+            </div>
+            <BarMetric
+              label="Stress Index"
+              value={(L.stress??0)*100} max={100}
+              color={stressColor(L.stress??0)}
+              valueLabel={`${fmt((L.stress??0)*100,1)} %`}
+            />
+            <BarMetric
+              label={`Risk Level: ${(L.risk??"normal").toUpperCase()}`}
+              value={{ normal:25, warning:65, critical:95 }[L.risk??"normal"]??25}
+              max={100}
+              color={{ normal:C.green, warning:C.amber, critical:C.red }[L.risk??"normal"]}
+              valueLabel={(L.risk??"normal").toUpperCase()}
+            />
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:5, marginTop:9 }}>
+              <div style={{ padding:"7px 8px", background:C.surface, borderRadius:5 }}>
+                <div style={{ fontSize:8, color:C.muted, marginBottom:3 }}>Temp Forecast +60s</div>
+                <div style={{ fontSize:15, fontWeight:700, fontFamily:MONO, color:(L.tempFC??0)>42?C.amber:C.text }}>
+                  {fmt(L.tempFC,1)}<span style={{ fontSize:9, color:C.muted }}> °C</span>
+                </div>
               </div>
-              <span style={{fontSize:10,color:'#475569',background:'#0a0f1c',padding:'2px 6px',borderRadius:4}}>{healingActions.length}</span>
+              <div style={{ padding:"7px 8px", background:C.surface, borderRadius:5 }}>
+                <div style={{ fontSize:8, color:C.muted, marginBottom:3 }}>Degradation Rate</div>
+                <div style={{ fontSize:12, fontWeight:700, fontFamily:MONO, color:C.text }}>
+                  {L.degRate!=null ? L.degRate.toExponential(2) : "—"}
+                  <div style={{ fontSize:8, color:C.muted }}>cap. loss/hr</div>
+                </div>
+              </div>
             </div>
-            <HealingLog actions={healingActions}/>
+            <div style={{ padding:"8px 9px", background:C.surface, borderRadius:5, marginTop:5 }}>
+              <div style={{ fontSize:8, color:C.muted, marginBottom:3 }}>Remaining Useful Life (est.)</div>
+              <div style={{ display:"flex", alignItems:"baseline", gap:4 }}>
+                <span style={{ fontSize:20, fontWeight:700, fontFamily:MONO, color:(L.rul??9999)<500?C.amber:C.green }}>
+                  {fmtI(L.rul)}
+                </span>
+                <span style={{ fontSize:9, color:C.muted }}>cycles</span>
+              </div>
+            </div>
           </div>
 
-          {/* Drive Mode */}
-          <div style={{background:'#0f172a',borderRadius:10,border:'1px solid #1e293b',padding:'10px 14px',display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-            <div>
-              <div style={{fontSize:10,color:'#475569',textTransform:'uppercase',letterSpacing:0.3}}>Drive cycle</div>
-              <div style={{fontSize:14,fontWeight:500,color:'#e2e8f0',textTransform:'capitalize',marginTop:2}}>{latest.phase || 'Urban'}</div>
+          {/* EKF State */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, padding:"10px 12px", flexShrink:0 }}>
+            <div style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em", marginBottom:7 }}>
+              Extended Kalman Filter State
+              <span style={{ color:C.dim, fontWeight:400 }}> · 1RC Thevenin Model</span>
             </div>
-            <div style={{padding:'4px 10px',background: latest.phase === 'highway' ? '#172554' : latest.phase === 'charge' ? '#052e16' : '#1c1917',borderRadius:6,fontSize:11,color: latest.phase === 'highway' ? '#60a5fa' : latest.phase === 'charge' ? '#4ade80' : '#a8a29e'}}>
-              {latest.phase === 'charge' ? 'Regen/Charging' : latest.phase === 'highway' ? 'High load' : 'Mixed load'}
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", borderTop:`1px solid ${C.border}` }}>
+              {[
+                { l:"OCV",             v:fmt(L.ocv,4),                 u:"V"  },
+                { l:"V_RC1 (polar)",   v:fmt(L.vrc1,4),                u:"V"  },
+                { l:"Innovation (ε)",  v:fmt(L.innov,4),               u:"V"  },
+                { l:"Int. Resistance", v:fmt((L.intRes??0)*1000,2),     u:"mΩ" },
+              ].map(({ l,v,u }) => (
+                <div key={l} style={{ padding:"6px 7px", borderRight:`1px solid ${C.border}`, borderBottom:`1px solid ${C.border}` }}>
+                  <div style={{ fontSize:8, color:C.muted, marginBottom:2 }}>{l}</div>
+                  <div style={{ fontSize:11, fontFamily:MONO, color:C.text, fontVariantNumeric:"tabular-nums" }}>
+                    {v} <span style={{ fontSize:8, color:C.dim }}>{u}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div style={{ marginTop:7 }}>
+              <BarMetric
+                label="Estimation Confidence"
+                value={(L.conf??0.96)*100} max={100} color={C.blue}
+                valueLabel={`${fmt((L.conf??0.96)*100,1)} %`}
+              />
+            </div>
+          </div>
+
+          {/* AI Intervention Log */}
+          <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:7, display:"flex", flexDirection:"column", flex:1, overflow:"hidden" }}>
+            <div style={{
+              padding:"7px 12px", borderBottom:`1px solid ${C.border}`,
+              display:"flex", alignItems:"center", justifyContent:"space-between", flexShrink:0,
+            }}>
+              <span style={{ fontSize:8, color:C.muted, textTransform:"uppercase", letterSpacing:"0.07em" }}>
+                AI Intervention Log
+              </span>
+              <span style={{
+                fontSize:9, fontFamily:MONO,
+                color: healLog.length ? C.amber : C.muted,
+                background:C.surface, padding:"1px 6px", borderRadius:3,
+              }}>
+                {healLog.length} events
+              </span>
+            </div>
+            <div style={{ flex:1, overflowY:"auto" }}>
+              {healLog.length === 0 ? (
+                <div style={{ padding:"16px 12px", color:C.dim, fontSize:11, textAlign:"center", lineHeight:1.6 }}>
+                  No interventions triggered.<br/>
+                  <span style={{ fontSize:9 }}>AI operating within nominal bounds.</span>
+                </div>
+              ) : (
+                healLog.map((a, i) => <HealingEntry key={i} a={a} i={i}/>)
+              )}
             </div>
           </div>
         </div>
       </div>
 
-      {/* ─── Bottom Status ─── */}
-      <div style={{padding:'8px 20px',borderTop:'1px solid #0f172a',display:'flex',justifyContent:'space-between',alignItems:'center',fontSize:10,color:'#475569'}}>
-        <div style={{display:'flex',gap:16}}>
-          <span>Pack: 96s4p NMC</span>
-          <span>Nominal: 69 kWh / 345.6V</span>
-          <span>Firmware: v2.1.4-rc3</span>
+      {/* ── FOOTER ───────────────────────────────────────────────────────── */}
+      <footer style={{
+        height:28, borderTop:`1px solid ${C.border}`,
+        display:"flex", alignItems:"center", justifyContent:"space-between",
+        padding:"0 14px", flexShrink:0, background:C.surface,
+      }}>
+        <div style={{ display:"flex", gap:10, fontSize:9, color:C.muted, fontFamily:MONO }}>
+          <span>{vehicle.name}</span>
+          <span>·</span>
+          <span>{vehicle.sub}</span>
+          {appMode === "demo" && (
+            <>
+              <span>·</span>
+              <span style={{ color:activeSc.color }}>{activeSc.label}</span>
+            </>
+          )}
+          {appMode === "live" && (
+            <>
+              <span>·</span>
+              <span style={{ color: liveStatus==="connected" ? C.green : C.amber }}>
+                {liveStatus === "connected" ? `LIVE · ${liveInfo.protocol}` : "LIVE · WAITING"}
+              </span>
+            </>
+          )}
+          {L.dataSource && (
+            <>
+              <span>·</span>
+              <span>{L.dataSource}</span>
+            </>
+          )}
         </div>
-        <div style={{display:'flex',gap:12,alignItems:'center'}}>
-          <span style={{display:'flex',alignItems:'center',gap:4}}><div style={{width:5,height:5,borderRadius:'50%',background:'#10b981'}}/>EKF active</span>
-          <span style={{display:'flex',alignItems:'center',gap:4}}><div style={{width:5,height:5,borderRadius:'50%',background:'#3b82f6'}}/>ML online</span>
-          <span>Uptime: {Math.floor(tick*0.6/60)}h {Math.round(tick*0.6%60)}m</span>
+        <div style={{ display:"flex", gap:14, fontSize:9, color:C.muted }}>
+          {[
+            { d:C.green, l:"EKF Active"    },
+            { d:C.blue,  l:"XGBoost Live"  },
+            { d:C.purple,l:"AI Engine"     },
+            { d:wsStatus==="live"?C.green:C.red, l:"WebSocket" },
+          ].map(({ d,l }) => (
+            <div key={l} style={{ display:"flex", alignItems:"center", gap:4 }}>
+              <div style={{ width:4, height:4, borderRadius:"50%", background:d }}/>
+              <span>{l}</span>
+            </div>
+          ))}
+          <span style={{ color:C.dim }}>VoltGuard BMS 2.1</span>
         </div>
-      </div>
+      </footer>
     </div>
   );
 }

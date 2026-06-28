@@ -14,7 +14,7 @@ import numpy as np
 from typing import Tuple, Optional
 from dataclasses import dataclass, field
 from config import (
-    R0, R1, C1, TAU1, CELL_NOMINAL_CAPACITY,
+    R0, R1, C1, TAU1, CELL_NOMINAL_CAPACITY, CELL_NOMINAL_VOLTAGE,
     EKF_PROCESS_NOISE, EKF_MEASUREMENT_NOISE, EKF_INITIAL_COVARIANCE,
     OCV_SOC_TABLE, CELL_MAX_VOLTAGE, CELL_MIN_VOLTAGE
 )
@@ -277,15 +277,29 @@ class PackEstimator:
     """
     Pack-level SoC estimator that manages per-cell EKFs
     and aggregates results.
+
+    cell_capacity_ah and cell_nominal_voltage should be the VEHICLE's actual
+    cell specs (from VehicleProfile) so that coulomb-counting and energy
+    calculations are correct regardless of chemistry or cell format.
     """
 
-    def __init__(self, n_cells: int = 96, n_parallel: int = 4):
+    def __init__(
+        self,
+        n_cells: int = 96,
+        n_parallel: int = 4,
+        cell_capacity_ah: float = None,
+        cell_nominal_voltage: float = None,
+    ):
         self.n_series = n_cells
         self.n_parallel = n_parallel
-        # Use single representative cell EKF (most practical approach)
+        # Use vehicle cell capacity for accurate coulomb counting.
+        # Falls back to NASA cell specs if not supplied.
+        self.cell_cap_ah = cell_capacity_ah    if cell_capacity_ah    is not None else CELL_NOMINAL_CAPACITY
+        self.cell_nom_v  = cell_nominal_voltage if cell_nominal_voltage is not None else CELL_NOMINAL_VOLTAGE
+
         self.cell_ekf = ExtendedKalmanFilter(
             initial_soc=0.8,
-            capacity_ah=CELL_NOMINAL_CAPACITY * n_parallel,
+            capacity_ah=self.cell_cap_ah * n_parallel,
         )
 
     def step(
@@ -293,31 +307,35 @@ class PackEstimator:
         pack_voltage: float,
         pack_current: float,
         temperature: float,
-        dt: float
+        dt: float,
+        range_efficiency_km_kwh: float = 6.5,
     ) -> dict:
         """
         Estimate pack SoC from pack-level measurements.
-        
+
         Args:
             pack_voltage: Total pack voltage (V)
             pack_current: Pack current (A)
             temperature: Average cell temperature (°C)
             dt: Time step (seconds)
+            range_efficiency_km_kwh: Vehicle-specific km/kWh for range estimate
         """
         cell_voltage = pack_voltage / self.n_series
         cell_current = pack_current / self.n_parallel
 
         result = self.cell_ekf.step(cell_voltage, cell_current, dt, temperature)
-        
-        # Add pack-level quantities
-        result['pack_voltage'] = round(pack_voltage, 2)
-        result['pack_current'] = round(pack_current, 2)
-        result['pack_power_kw'] = round(pack_voltage * pack_current / 1000, 2)
+
+        # Pack-level aggregates using vehicle cell specs
+        result['pack_voltage']         = round(pack_voltage, 2)
+        result['pack_current']         = round(pack_current, 2)
+        result['pack_power_kw']        = round(pack_voltage * pack_current / 1000, 2)
         result['energy_remaining_kwh'] = round(
-            result['soc'] * CELL_NOMINAL_CAPACITY * self.n_parallel * 
-            self.n_series * CELL_NOMINAL_VOLTAGE / 1000, 2
+            result['soc'] * self.cell_cap_ah * self.n_parallel *
+            self.n_series * self.cell_nom_v / 1000, 2
         )
-        result['estimated_range_km'] = round(result['energy_remaining_kwh'] * 6.5, 1)
+        result['estimated_range_km']   = round(
+            result['energy_remaining_kwh'] * range_efficiency_km_kwh, 1
+        )
 
         return result
 

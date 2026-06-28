@@ -385,54 +385,105 @@ def train_models(data: pd.DataFrame, output_dir: str = "./models") -> dict:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="VoltGuard BMS Training")
-    parser.add_argument("--data_dir", default="./data")
-    parser.add_argument("--output_dir", default="./models")
-    parser.add_argument("--nasa", action="store_true")
-    parser.add_argument("--synthetic", action="store_true")
-    parser.add_argument("--n_cycles", type=int, default=200)
+    parser = argparse.ArgumentParser(
+        description="VoltGuard BMS — Model Training Pipeline (real data only)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Data sources (in priority order):
+  --nasa       NASA PCoE dataset (.mat files, B0005–B0018)
+  --csv        Custom CSV with columns: voltage, current, temperature, capacity
+
+NOTE: Synthetic data generation has been removed. Only real,
+      verified battery measurement data is accepted.
+
+Examples:
+  python train_model.py --nasa --data_dir ./data
+  python train_model.py --data_dir ./data          # auto-detects CSV or .mat
+        """,
+    )
+    parser.add_argument("--data_dir", default="./data",
+                        help="Directory containing .mat or .csv data files")
+    parser.add_argument("--output_dir", default="./models",
+                        help="Directory to save trained models")
+    parser.add_argument("--nasa", action="store_true",
+                        help="Explicitly parse .mat files as NASA PCoE format")
     args = parser.parse_args()
 
     print("=" * 60)
-    print("  VoltGuard BMS - Training on Real Battery Data")
+    print("  VoltGuard BMS — Training on Real Battery Data")
+    print("  Data source: NASA PCoE / custom CSV only")
     print("=" * 60)
 
     raw_data = None
 
-    if args.nasa:
+    # ── Attempt NASA .mat loading ─────────────────────────────────────
+    mat_files = [f for f in os.listdir(args.data_dir) if f.endswith(".mat")] \
+        if os.path.isdir(args.data_dir) else []
+
+    if args.nasa or mat_files:
+        print(f"\nFound {len(mat_files)} .mat file(s) in '{args.data_dir}' — loading NASA PCoE data...")
         raw_data = load_nasa_data(args.data_dir)
+        if raw_data is not None:
+            print(f"NASA data loaded: {len(raw_data):,} raw samples")
 
+    # ── Attempt CSV loading ───────────────────────────────────────────
     if raw_data is None:
-        print("\nNo NASA data loaded. Generating physics-based synthetic data...")
-        # Inline synthetic generation as fallback
-        rng = np.random.default_rng(42)
-        frames = []
-        for cyc in range(args.n_cycles):
-            n = 360
-            t = np.arange(n)
-            curr = 15*np.sin(2*np.pi*t/120) + 8*np.sin(2*np.pi*t/30) + rng.normal(0,2,n)
-            curr = np.clip(curr, -40, 60)
-            cap = CELL_NOMINAL_CAPACITY * (1 - min(0.2, 0.0001*cyc))
-            s = np.zeros(n); s[0] = 0.9
-            for j in range(1,n): s[j] = np.clip(s[j-1] - curr[j]/(3600*cap), 0.05, 0.98)
-            ocv = np.interp(s, np.array(OCV_SOC_TABLE['soc']), np.array(OCV_SOC_TABLE['ocv']))
-            v = ocv - curr*R0*(1+0.5*min(0.2,0.0001*cyc)) + rng.normal(0,0.003,n)
-            v = np.clip(v, CELL_MIN_VOLTAGE, CELL_MAX_VOLTAGE+0.05)
-            tmp = np.zeros(n); tmp[0] = 25 + rng.normal(0,2)
-            for j in range(1,n): tmp[j] = tmp[j-1] + (curr[j]**2*R0/1200 - 0.005*(tmp[j-1]-25)) + rng.normal(0,0.02)
-            tmp = np.clip(tmp, 15, 65)
-            frames.append(pd.DataFrame({'voltage':v,'current':np.abs(curr),'temperature':tmp,'capacity':cap,'cycle_num':cyc,'battery':'synthetic'}))
-            if (cyc+1) % 50 == 0: print(f"  Generated {cyc+1}/{args.n_cycles} cycles")
-        raw_data = pd.concat(frames, ignore_index=True)
+        csv_files = [f for f in os.listdir(args.data_dir) if f.endswith(".csv")] \
+            if os.path.isdir(args.data_dir) else []
+        if csv_files:
+            print(f"\nFound CSV file(s): {csv_files}. Loading...")
+            frames = []
+            for csv_file in csv_files:
+                try:
+                    df = pd.read_csv(os.path.join(args.data_dir, csv_file))
+                    required = {"voltage", "current", "temperature"}
+                    if not required.issubset(df.columns):
+                        print(f"  Skipping {csv_file}: missing columns {required - set(df.columns)}")
+                        continue
+                    if "cycle_num" not in df.columns:
+                        df["cycle_num"] = 0
+                    if "battery" not in df.columns:
+                        df["battery"] = csv_file
+                    frames.append(df)
+                    print(f"  {csv_file}: {len(df):,} rows loaded")
+                except Exception as exc:
+                    print(f"  {csv_file}: error — {exc}")
+            if frames:
+                raw_data = pd.concat(frames, ignore_index=True)
 
-    print(f"\nEngineering features from {len(raw_data)} raw samples...")
+    # ── No real data found — abort with clear message ─────────────────
+    if raw_data is None or len(raw_data) == 0:
+        print("\n" + "=" * 60)
+        print("  ERROR: No real battery data found.")
+        print("=" * 60)
+        print("""
+To train the models, provide one of the following:
+
+  Option A — NASA PCoE Battery Dataset (recommended):
+    1. Download from: https://ti.arc.nasa.gov/tech/dash/groups/pcoe/
+                      prognostic-data-repository/
+    2. Place B0005.mat, B0006.mat, B0007.mat, B0018.mat in ./data/
+    3. Run: python train_model.py --nasa --data_dir ./data
+
+  Option B — Custom CSV:
+    1. Prepare a CSV with columns: voltage, current, temperature, capacity
+    2. Place in ./data/
+    3. Run: python train_model.py --data_dir ./data
+
+Synthetic data generation is not supported in VoltGuard BMS 2.0.
+All models must be trained on verified, real-world battery measurements.
+        """)
+        raise SystemExit(1)
+
+    print(f"\nEngineering features from {len(raw_data):,} raw samples...")
     feature_data = engineer_features(raw_data)
-    print(f"Feature matrix: {feature_data.shape[0]} samples × {feature_data.shape[1]} columns")
+    print(f"Feature matrix: {feature_data.shape[0]:,} samples × {feature_data.shape[1]} columns")
+    print(f"Targets: {ML_TARGET_NAMES}")
 
-    # Save processed data
     os.makedirs(args.data_dir, exist_ok=True)
-    feature_data.to_csv(os.path.join(args.data_dir, "processed_features.csv"), index=False)
-    print(f"Processed data saved to {args.data_dir}/processed_features.csv")
+    processed_path = os.path.join(args.data_dir, "processed_features.csv")
+    feature_data.to_csv(processed_path, index=False)
+    print(f"Processed features saved to {processed_path}")
 
     results = train_models(feature_data, args.output_dir)
 
@@ -441,5 +492,5 @@ if __name__ == "__main__":
     print("=" * 60)
     for target, m in results.items():
         status = "GOOD" if m['r2'] > 0.7 else "OK" if m['r2'] > 0.4 else "NEEDS MORE DATA"
-        print(f"  {target}: R²={m['r2']:.4f}  [{status}]")
-    print("\nModels ready at ./models/bms_models.pkl")
+        print(f"  {target:30s}  R²={m['r2']:.4f}  MAE={m['mae']:.6f}  [{status}]")
+    print(f"\nModels saved to {args.output_dir}/bms_models.pkl")
